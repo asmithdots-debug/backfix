@@ -1,54 +1,85 @@
 package com.util.imebackfix
 
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.util.Log
+import android.view.View
 import android.widget.EditText
+import android.widget.TextView
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 
 /**
- * ColorOS Global Search (com.oppo.quicksearchbox) already has an "Enter launches the top
- * result" feature (SearchBar's onEditorAction -> r0() -> ShelfSearchViewModel.Z0(), logged
- * internally under the tag "TopResult.ImeAction") but it silently no-ops in two spots:
- *  1) SearchBar.r0() only calls the best-match listener when its internal state enum happens
- *     to be in the exact right value at the moment Enter is pressed.
- *  2) ShelfSearchViewModel.Z0() additionally requires the top-result payload's cached key to
- *     still match the current query text, which can be stale due to search debouncing.
- * Both hooks below bypass those checks so Enter reliably launches whatever the top result
- * currently displayed is, matching iOS Spotlight behavior.
+ * ColorOS Global Search (com.oppo.quicksearchbox): Enter launches the top result (iOS Spotlight
+ * style), and when nothing on the phone matches, Enter opens a Google search in Chrome.
+ *
+ * The app is R8-obfuscated and the names move between versions, so the hooks are described per
+ * version in [Names]. Detected by which top-result feature class exists:
+ *  - 16.x (until 2026-11): package `Pk`, SearchBar.r0, ShelfSearchViewModel.z1/D0/Z0
+ *  - 17.3.1 (2026-11-30): package `jn`, widget.r.e0, ShelfSearchViewModel.O1/O0/p1
+ * Anchors to find them again: strings "TopResult.ImeAction" (dispatch) and
+ * "NOT post SearchBar livedata" (post) in ShelfSearchViewModel; setOnEditorActionListener in the bar.
  */
 object QuickSearchBoxHook {
 
     private const val TAG = "BackFix"
+    private const val ACTIVITY = "com.oplus.globalsearch.ui.SearchActivity"
+    private const val VIEW_MODEL = "com.oplus.globalsearch.ui.viewmodel.ShelfSearchViewModel"
+    private const val CONFIG = "com.oplus.globalsearch.assist.TrackingConfigManager"
+
+    private class Names(
+        val featureClass: String,      // TopResultFeature: gdb() = Enter wired, gdc() = top result computed
+        val bestResultConfig: String,  // TrackingConfigManager getter of the best-result level
+        val postMethod: String,        // ShelfSearchViewModel: posts the top result if gdb()
+        val liveDataGetter: String,    // ShelfSearchViewModel: LiveData of the top result
+        val dispatchMethod: String,    // ShelfSearchViewModel: Enter -> launch, with a key check
+        val dispatchClass: String,     // static gdb(context/activity, payload) = the real launch
+        val searchBar: String,         // search bar view with the Enter handler
+        val enterMethod: String,       // its Enter handler
+        val listenerType: String,      // best-match listener interface, gda() = launch top result
+    )
+
+    private val V17 = Names(
+        "jn.gdt", "gdv", "O1", "O0", "p1", "jn.b",
+        "com.oplus.globalsearch.ui.widget.r", "e0", "com.oplus.globalsearch.ui.widget.gdc\$gdc",
+    )
+    private val V16 = Names(
+        "Pk.gdt", "gdl", "z1", "D0", "Z0", "Pk.b",
+        "com.oplus.globalsearch.ui.widget.SearchBar", "r0", "com.oplus.globalsearch.ui.widget.gdb.gdc",
+    )
 
     @Volatile private var bestMatchListenerField: java.lang.reflect.Field? = null
 
     fun install(lpparam: XC_LoadPackage.LoadPackageParam) {
-        hookBestResultConfig(lpparam)
-        hookFeatureFlag(lpparam)
-        hookTopResultPost(lpparam)
-        hookSearchBarEnter(lpparam)
-        hookTopResultDispatch(lpparam)
-        hookClearOnResume(lpparam)
-        hookFinishOnUserLeave(lpparam)
+        val cl = lpparam.classLoader
+        val n = when {
+            XposedHelpers.findClassIfExists(V17.featureClass, cl) != null -> V17
+            XposedHelpers.findClassIfExists(V16.featureClass, cl) != null -> V16
+            else -> null
+        }
+        XposedBridge.log("$TAG: quicksearchbox names = ${n?.featureClass ?: "unknown"}")
+        if (n != null) {
+            hookFeatureFlags(cl, n)
+            hookBestResultConfig(cl, n)
+            hookTopResultPost(cl, n)
+            hookSearchBarEnter(cl, n)
+            hookTopResultDispatch(cl, n)
+        }
+        hookClearOnResume(cl)
+        hookFinishOnUserLeave()
     }
 
-    /**
-     * SearchActivity never finishes itself after launching an app from a result (true whether
-     * launched by a tap or by our Enter fix - neither path calls finish()), so it just sits
-     * paused in its own task. Leaving the launched app via back/home then surfaces this stale
-     * search screen instead of the real home screen. onUserLeaveHint() fires precisely when the
-     * user intentionally navigates away (launching something, pressing home) and not for
-     * incidental focus loss (dialogs, notification shade), so it's the correct point to close it.
-     */
-    private fun hookFinishOnUserLeave(lpparam: XC_LoadPackage.LoadPackageParam) {
+    /** Leaving an app launched from search (back/home) must not surface the stale search screen. */
+    private fun hookFinishOnUserLeave() {
         try {
             XposedBridge.hookAllMethods(Activity::class.java, "onUserLeaveHint", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val activity = param.thisObject as? Activity ?: return
-                    if (activity.javaClass.name != "com.oplus.globalsearch.ui.SearchActivity") return
+                    if (activity.javaClass.name != ACTIVITY) return
                     try {
                         if (!activity.isFinishing) activity.finish()
                     } catch (t: Throwable) {
@@ -56,110 +87,102 @@ object QuickSearchBoxHook {
                     }
                 }
             })
-            XposedBridge.log("$TAG: hooked Activity.onUserLeaveHint for SearchActivity auto-finish")
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: failed to hook onUserLeaveHint: ${t.message}")
         }
     }
 
-    /**
-     * The search Activity is reused (not recreated) between openings, so leftover query text
-     * survives silently. Clear it on resume so reopening the search always starts from an empty
-     * field instead of the previous query.
-     */
-    private fun hookClearOnResume(lpparam: XC_LoadPackage.LoadPackageParam) {
-        try {
-            val activityClass = XposedHelpers.findClass(
-                "com.oplus.globalsearch.ui.SearchActivity", lpparam.classLoader
-            )
-            val doClear = { param: XC_MethodHook.MethodHookParam ->
-                try {
-                    val editText = XposedHelpers.callMethod(param.thisObject, "gdk") as? EditText
-                    if (editText != null && !editText.text.isNullOrEmpty()) {
-                        editText.setText("")
-                    }
-                } catch (t: Throwable) {
-                    XposedBridge.log("$TAG: clear-on-resume failed: ${Log.getStackTraceString(t)}")
+    /** The no-argument method returning the query EditText (16.x: gdk(), 17.x: gdg()), found by type. */
+    private fun editTextGetter(start: Class<*>): java.lang.reflect.Method? {
+        var c: Class<*>? = start
+        while (c != null && c != Activity::class.java) {
+            for (m in c.declaredMethods) {
+                if (m.parameterTypes.isEmpty() && EditText::class.java.isAssignableFrom(m.returnType)) {
+                    m.isAccessible = true
+                    return m
                 }
             }
+            c = c.superclass
+        }
+        return null
+    }
+
+    /** The search Activity is reused between openings: start every opening from an empty field. */
+    private fun hookClearOnResume(cl: ClassLoader) {
+        try {
+            val activityClass = XposedHelpers.findClass(ACTIVITY, cl)
+            val getter = editTextGetter(activityClass)
+            if (getter == null) {
+                XposedBridge.log("$TAG: no EditText getter on SearchActivity, clear-on-resume off")
+                return
+            }
             XposedBridge.hookAllMethods(activityClass, "onResume", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) = doClear(param)
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    try {
+                        val editText = getter.invoke(param.thisObject) as? EditText
+                        if (editText != null && !editText.text.isNullOrEmpty()) editText.setText("")
+                    } catch (t: Throwable) {
+                        XposedBridge.log("$TAG: clear-on-resume failed: ${Log.getStackTraceString(t)}")
+                    }
+                }
             })
-            XposedBridge.log("$TAG: hooked SearchActivity.onResume for clear")
+            XposedBridge.log("$TAG: hooked SearchActivity.onResume for clear via ${getter.name}")
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: failed to hook SearchActivity.onResume: ${t.message}")
         }
     }
 
     /**
-     * Pk.gdt.gdb() (TopResultFeature.isEnableSearchBarAndIme) gates the whole "Enter launches
-     * top result" pipeline behind a remote rollout flag (TrackingConfigManager value must be
-     * exactly 2) that isn't enabled for this device/account, so ShelfSearchViewModel.z1() never
-     * populates the LiveData the rest of the flow depends on. Force it on unconditionally.
+     * TopResultFeature: gdb() wires the top result to Enter (remote rollout flag, off here; also off
+     * on foldables), gdc() computes a top result at all (off with "Local App Display Horizontally").
      */
-    private fun hookFeatureFlag(lpparam: XC_LoadPackage.LoadPackageParam) {
-        try {
-            val flagClass = XposedHelpers.findClass("Pk.gdt", lpparam.classLoader)
-            XposedBridge.hookAllMethods(flagClass, "gdb", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    param.result = true
-                }
-            })
-            XposedBridge.log("$TAG: hooked Pk.gdt.gdb feature flag in quicksearchbox")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: failed to hook Pk.gdt.gdb: ${t.message}")
+    private fun hookFeatureFlags(cl: ClassLoader, n: Names) {
+        val featureClass = XposedHelpers.findClassIfExists(n.featureClass, cl) ?: return
+        for (name in listOf("gdb", "gdc")) {
+            try {
+                XposedBridge.hookAllMethods(featureClass, name, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.result = true
+                    }
+                })
+                XposedBridge.log("$TAG: hooked ${n.featureClass}.$name feature flag")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: failed to hook ${n.featureClass}.$name: ${t.message}")
+            }
         }
     }
 
-    /**
-     * TrackingConfigManager.gdl() ("getBestResultFeature") is the source both TopResult flags
-     * read: Pk.gdt.gdc() (compute the top result at all, needs >= 1, checked in Pk.gds.gdq) and
-     * Pk.gdt.gdb() (wire it to Enter, needs == 2). Its value comes from OPPO's cloud config and
-     * can be null (config not fetched, e.g. right after a reboot) — then gdc() is false, no top
-     * result is computed and Enter has nothing to launch. Force the feature level to 2. This method
-     * is large (JSON parsing), so unlike gdb()/z1 it is not inlined into its callers.
-     */
-    private fun hookBestResultConfig(lpparam: XC_LoadPackage.LoadPackageParam) {
+    /** The best-result level from OPPO's cloud config (null right after boot): force level 2. */
+    private fun hookBestResultConfig(cl: ClassLoader, n: Names) {
         try {
-            val configClass = XposedHelpers.findClass(
-                "com.oplus.globalsearch.assist.TrackingConfigManager", lpparam.classLoader
-            )
-            XposedBridge.hookAllMethods(configClass, "gdl", object : XC_MethodHook() {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(CONFIG, cl), n.bestResultConfig, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     param.result = 2
                 }
             })
-            XposedBridge.log("$TAG: hooked TrackingConfigManager.gdl (best result feature = 2)")
+            XposedBridge.log("$TAG: hooked TrackingConfigManager.${n.bestResultConfig} (best result feature = 2)")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: failed to hook TrackingConfigManager.gdl: ${t.message}")
+            XposedBridge.log("$TAG: failed to hook TrackingConfigManager.${n.bestResultConfig}: ${t.message}")
         }
     }
 
-    /**
-     * ShelfSearchViewModel.z1(payload) posts the top result into D0() only `if (Pk.gdt.gdb())`.
-     * Hooking gdb() alone is not enough on every Xposed implementation: ART may inline that small
-     * static check into z1 (seen with Vector 2.2 — gdb hook installed, but z1 still skipped the
-     * post, so SearchActivity.R1 found D0() empty and Enter did nothing). Post it ourselves.
-     */
-    private fun hookTopResultPost(lpparam: XC_LoadPackage.LoadPackageParam) {
+    /** The post is guarded by the small static flag that ART may inline: post the top result ourselves. */
+    private fun hookTopResultPost(cl: ClassLoader, n: Names) {
         try {
-            val viewModelClass = XposedHelpers.findClass(
-                "com.oplus.globalsearch.ui.viewmodel.ShelfSearchViewModel", lpparam.classLoader
-            )
-            XposedBridge.hookAllMethods(viewModelClass, "z1", object : XC_MethodHook() {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(VIEW_MODEL, cl), n.postMethod, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     try {
-                        val liveData = XposedHelpers.callMethod(param.thisObject, "D0")
+                        val liveData = XposedHelpers.callMethod(param.thisObject, n.liveDataGetter)
                         XposedHelpers.callMethod(liveData, "gdo", param.args.getOrNull(0))
                         param.result = null
                     } catch (t: Throwable) {
-                        XposedBridge.log("$TAG: ShelfSearchViewModel.z1 override failed: ${Log.getStackTraceString(t)}")
+                        XposedBridge.log("$TAG: ${n.postMethod} override failed: ${Log.getStackTraceString(t)}")
                     }
                 }
             })
-            XposedBridge.log("$TAG: hooked ShelfSearchViewModel.z1 in quicksearchbox")
+            XposedBridge.log("$TAG: hooked ShelfSearchViewModel.${n.postMethod}")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: failed to hook ShelfSearchViewModel.z1: ${t.message}")
+            XposedBridge.log("$TAG: failed to hook ShelfSearchViewModel.${n.postMethod}: ${t.message}")
         }
     }
 
@@ -178,67 +201,76 @@ object QuickSearchBoxHook {
         return null
     }
 
-    private fun hookSearchBarEnter(lpparam: XC_LoadPackage.LoadPackageParam) {
+    /**
+     * Enter in the search field: launch the top result whatever the bar's internal state is; if
+     * there is none (nothing on the phone matches), search Google in Chrome, as it used to.
+     */
+    private fun hookSearchBarEnter(cl: ClassLoader, n: Names) {
         try {
-            val searchBarClass = XposedHelpers.findClass(
-                "com.oplus.globalsearch.ui.widget.SearchBar", lpparam.classLoader
-            )
-            val listenerInterface = XposedHelpers.findClass(
-                "com.oplus.globalsearch.ui.widget.gdb.gdc", lpparam.classLoader
-            )
-            XposedBridge.hookAllMethods(searchBarClass, "r0", object : XC_MethodHook() {
+            val searchBarClass = XposedHelpers.findClass(n.searchBar, cl)
+            val listenerInterface = XposedHelpers.findClass(n.listenerType, cl)
+            XposedBridge.hookAllMethods(searchBarClass, n.enterMethod, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     try {
-                        XposedBridge.log("$TAG: SearchBar.r0 called, thisClass=${param.thisObject.javaClass.name}")
+                        val bar = param.thisObject as View
+                        val query = ((param.args.getOrNull(0) as? TextView)?.text ?: "").toString().trim()
+                        if (query.isEmpty()) return     // empty field: the app's own handling
                         val field = bestMatchListenerField
-                            ?: findFieldByType(param.thisObject.javaClass, listenerInterface)
-                                ?.also { bestMatchListenerField = it }
-                        if (field == null) {
-                            XposedBridge.log("$TAG: no field of type $listenerInterface found")
-                            return
-                        }
-                        val listener = field.get(param.thisObject)
-                        XposedBridge.log("$TAG: listener field=${field.name} value=$listener")
-                        if (listener == null) return
-                        val handled = XposedHelpers.callMethod(listener, "gda") as? Boolean
-                        XposedBridge.log("$TAG: gda() returned $handled")
-                        if (handled == null) return
-                        param.result = handled
+                            ?: findFieldByType(bar.javaClass, listenerInterface)?.also { bestMatchListenerField = it }
+                        val listener = field?.get(bar)
+                        val launched = listener != null && XposedHelpers.callMethod(listener, "gda") == true
+                        XposedBridge.log("$TAG: Enter: top result launched=$launched")
+                        if (launched || webSearch(bar.context, query)) param.result = true
                     } catch (t: Throwable) {
-                        XposedBridge.log("$TAG: SearchBar.r0 override failed: ${Log.getStackTraceString(t)}")
+                        XposedBridge.log("$TAG: ${n.enterMethod} override failed: ${Log.getStackTraceString(t)}")
                     }
                 }
             })
-            XposedBridge.log("$TAG: hooked SearchBar.r0 in quicksearchbox")
+            XposedBridge.log("$TAG: hooked ${n.searchBar}.${n.enterMethod}")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: failed to hook SearchBar.r0: ${t.message}")
+            XposedBridge.log("$TAG: failed to hook ${n.searchBar}.${n.enterMethod}: ${t.message}")
         }
     }
 
-    private fun hookTopResultDispatch(lpparam: XC_LoadPackage.LoadPackageParam) {
+    private fun webSearch(context: Context, query: String): Boolean {
+        val uri = Uri.parse("https://www.google.com/search?q=" + Uri.encode(query))
+        for (pkg in listOf("com.android.chrome", null)) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (pkg != null) intent.setPackage(pkg)
+                context.startActivity(intent)
+                return true
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG: web search via ${pkg ?: "default browser"} failed: ${t.message}")
+            }
+        }
+        return false
+    }
+
+    /** The launch also checks that the payload's cached key still equals the query (debounce): skip it. */
+    private fun hookTopResultDispatch(cl: ClassLoader, n: Names) {
         try {
-            val viewModelClass = XposedHelpers.findClass(
-                "com.oplus.globalsearch.ui.viewmodel.ShelfSearchViewModel", lpparam.classLoader
-            )
-            XposedBridge.hookAllMethods(viewModelClass, "Z0", object : XC_MethodHook() {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(VIEW_MODEL, cl), n.dispatchMethod, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     try {
-                        val payload = param.args.getOrNull(0)
-                        XposedBridge.log("$TAG: ShelfSearchViewModel.Z0 called, payload=$payload")
-                        if (payload == null) return
-                        val context = XposedHelpers.callMethod(param.thisObject, "l")
-                        val dispatchClass = XposedHelpers.findClass("Pk.b", lpparam.classLoader)
-                        val result = XposedHelpers.callStaticMethod(dispatchClass, "gdb", context, payload)
-                        XposedBridge.log("$TAG: Pk.b.gdb returned $result")
-                        param.result = result
+                        // 17.x: p1(Activity, payload); 16.x: Z0(payload) with the context from l()
+                        val payload = param.args.lastOrNull()
+                        if (payload == null) {
+                            param.result = false
+                            return
+                        }
+                        val context = if (param.args.size >= 2) param.args[0]
+                        else XposedHelpers.callMethod(param.thisObject, "l")
+                        val dispatchClass = XposedHelpers.findClass(n.dispatchClass, cl)
+                        param.result = XposedHelpers.callStaticMethod(dispatchClass, "gdb", context, payload)
                     } catch (t: Throwable) {
-                        XposedBridge.log("$TAG: ShelfSearchViewModel.Z0 override failed: ${Log.getStackTraceString(t)}")
+                        XposedBridge.log("$TAG: ${n.dispatchMethod} override failed: ${Log.getStackTraceString(t)}")
                     }
                 }
             })
-            XposedBridge.log("$TAG: hooked ShelfSearchViewModel.Z0 in quicksearchbox")
+            XposedBridge.log("$TAG: hooked ShelfSearchViewModel.${n.dispatchMethod}")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: failed to hook ShelfSearchViewModel.Z0: ${t.message}")
+            XposedBridge.log("$TAG: failed to hook ShelfSearchViewModel.${n.dispatchMethod}: ${t.message}")
         }
     }
 }

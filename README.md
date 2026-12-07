@@ -86,6 +86,23 @@ Debugging tip: the hooks log every step (`BackFix: SearchBar.r0 called`, `gda() 
 flags/`z1` above. A hardware Enter sent via `adb shell input keyevent 66` arrives with action id
 `0` and is ignored by `SearchBar.P0` — test with the on-screen keyboard.
 
+#### Global Search 17.3.1 (2026-11-30 update) and web search on Enter
+
+The update renamed everything: `Pk` → `jn`, `SearchBar.r0` → `widget.r.e0`,
+`ShelfSearchViewModel.z1/D0/Z0` → `O1/O0/p1` (p1 now takes `(Activity, payload)`),
+`TrackingConfigManager.gdl` → `gdv`, the listener interface → `widget.gdc$gdc`. The hook now
+picks the name set by which feature class exists (`jn.gdt` or `Pk.gdt`), so both versions work.
+To find them again after the next update: decompile, grep `"TopResult.ImeAction"` (dispatch) and
+`"NOT post SearchBar livedata"` (post) in `ShelfSearchViewModel`, `setOnEditorActionListener`
+in the search bar widget.
+
+Also: when nothing on the phone matches (no top result), Enter opens
+`https://www.google.com/search?q=…` in Chrome (falling back to the default browser). The stock
+"Search with" row lost its Google tile — that row comes from OPPO's cloud `SearchMoreAppsConfig`,
+not a local check, so it is not restored. Tested on device: "Telegram" + Enter → Telegram;
+"qwzx weather madrid" + Enter → Chrome. Note: `adb shell input keyevent 66` does not trigger the
+IME action — tap the keyboard's own Enter key to test.
+
 ### 3. Global Search keeps the previous query text when reopened
 
 The search `Activity` is reused (not recreated) between openings, so whatever you typed last time
